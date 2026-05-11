@@ -1,0 +1,24 @@
+name: gemini_live_repository
+description: Repository that connects the voice_game app to the Gemini Live API for real-time spoken conversation (mic in -> WebSocket -> speaker out).
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ^3.11.5
+  flutter: ">=3.41.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_soloud: ^4.0.3
+  googleai_dart:
+    path: ../../third_party/googleai_dart
+  meta: ^1.17.0
+  permission_handler: ^12.0.1
+  record: ^6.2.0
+  web_socket: ^1.0.1
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
