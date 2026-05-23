@@ -7,34 +7,15 @@ import 'package:googleai_dart/googleai_dart.dart';
 import 'package:meta/meta.dart';
 import 'package:web_socket/web_socket.dart';
 
+import 'audio/audio_route_monitor.dart';
+import 'audio/gemini_live_audio_profile.dart';
+import 'audio/gemini_live_uplink_policy.dart';
 import 'audio/mic_capture.dart';
 import 'audio/speaker_playback.dart';
 import 'gemini_live_log.dart';
 import 'gemini_live_tool_handler.dart';
 import 'gemini_live_user_messages.dart';
 import 'models/gemini_live_status.dart';
-
-/// Tuned VAD / turn-taking for Live audio sessions.
-///
-/// Without this, the API defaults can end turns aggressively, treat ambient
-/// noise as speech, and interrupt the model often — which feels choppy and cuts
-/// the agent off mid-thought. Lower start sensitivity reduces false
-/// interruptions; longer silence + lower end sensitivity yields smoother
-/// hand-offs after the user stops talking.
-final RealtimeInputConfig _kGeminiLiveRealtimeInput = RealtimeInputConfig(
-  automaticActivityDetection: AutomaticActivityDetection.enabled(
-    silenceDurationMs: 1000,
-    prefixPaddingMs: 220,
-    startSensitivity: StartSensitivity.low,
-    endSensitivity: EndSensitivity.low,
-  ),
-  activityHandling: ActivityHandling.startOfActivityInterrupts,
-);
-
-/// After [BidiGenerateContentServerContent.turnComplete], we still hold
-/// [GeminiLiveSpeaking] and keep streaming silence to the API until this
-/// elapses, so local playback / room echo is not reported as user speech.
-const Duration _kPostTurnCompleteListeningDelay = Duration(milliseconds: 450);
 
 /// Orchestrates a single Gemini Live conversation: connects the WebSocket,
 /// pumps mic frames into it, plays the model's audio back through the
@@ -47,6 +28,7 @@ class GeminiLiveSession {
     required String model,
     required MicCapture mic,
     required SpeakerPlayback speaker,
+    AudioRouteMonitor? audioRouteMonitor,
     List<Tool>? liveTools,
     Content? liveSystemInstruction,
     GeminiLiveToolCallHandler? onToolCalls,
@@ -54,6 +36,7 @@ class GeminiLiveSession {
        _model = model,
        _mic = mic,
        _speaker = speaker,
+       _audioRouteMonitor = audioRouteMonitor ?? AudioRouteMonitor(),
        _liveTools = liveTools,
        _liveSystemInstruction = liveSystemInstruction,
        _onToolCalls = onToolCalls;
@@ -62,6 +45,7 @@ class GeminiLiveSession {
   final String _model;
   final MicCapture _mic;
   final SpeakerPlayback _speaker;
+  final AudioRouteMonitor _audioRouteMonitor;
   final List<Tool>? _liveTools;
   final Content? _liveSystemInstruction;
   final GeminiLiveToolCallHandler? _onToolCalls;
@@ -80,9 +64,10 @@ class GeminiLiveSession {
   /// Whether we already emitted [GeminiLiveSpeaking] for the current reply.
   bool _speakingUiActive = false;
 
-  /// While true, we stream silence to the Live API so speaker→mic bleed does
-  /// not register as user activity (prevents spurious barge-in / cut-offs).
-  bool _muteMicForAgentPlayback = false;
+  GeminiLiveAudioProfile _audioProfile = GeminiLiveAudioProfile.speakers;
+
+  /// After [turnComplete], speaker profile may stream silence briefly (echo).
+  bool _postTurnEchoGuardActive = false;
 
   Stream<GeminiLiveStatus> get statusStream => _statusController.stream;
 
@@ -109,6 +94,13 @@ class GeminiLiveSession {
       geminiLiveLog('Opening microphone stream…');
       final micStream = await _mic.start();
 
+      final route = await _audioRouteMonitor.currentRoute;
+      _audioProfile = GeminiLiveAudioProfile.forRoute(route);
+      geminiLiveLog(
+        'Audio profile route=$route postTurnEchoGuard='
+        '${_audioProfile.postTurnEchoGuard.inMilliseconds}ms',
+      );
+
       geminiLiveLog('Creating Live API client…');
       final liveClient = _client.createLiveClient();
       _liveClient = liveClient;
@@ -120,7 +112,7 @@ class GeminiLiveSession {
           generationConfig: LiveGenerationConfig.audioOnly(),
           systemInstruction: _liveSystemInstruction,
           tools: _liveTools,
-          realtimeInputConfig: _kGeminiLiveRealtimeInput,
+          realtimeInputConfig: _audioProfile.realtimeInputConfig,
         ),
       );
       _liveSession = session;
@@ -154,10 +146,12 @@ class GeminiLiveSession {
           final live = _liveSession;
           if (live != null && live.isConnected) {
             try {
-              final pcm = _muteMicForAgentPlayback
-                  ? Uint8List(chunk.length)
-                  : chunk;
-              live.sendAudio(pcm);
+              final mode = resolveUplinkSendMode(
+                postTurnEchoGuardActive: _postTurnEchoGuardActive,
+                useSilenceDuringPostTurnGuard:
+                    _audioProfile.useSilenceDuringPostTurnGuard,
+              );
+              live.sendAudio(uplinkPayloadForChunk(chunk, mode));
             } catch (e, st) {
               geminiLiveLog(
                 'sendAudio failed (isConnected=${live.isConnected})',
@@ -271,8 +265,9 @@ class GeminiLiveSession {
         :final interrupted,
       ):
         if (interrupted ?? false) {
+          geminiLiveLog('Server interrupted model output');
           _idleAfterAudioTimer?.cancel();
-          _muteMicForAgentPlayback = false;
+          _postTurnEchoGuardActive = false;
           unawaited(_speaker.clearQueuedAudio());
           _emitListening();
         } else if (modelTurn != null) {
@@ -372,7 +367,7 @@ class GeminiLiveSession {
       }
     }
     if (hadAudio) {
-      _muteMicForAgentPlayback = true;
+      _postTurnEchoGuardActive = false;
       _idleAfterAudioTimer?.cancel();
       if (!_speakingUiActive) {
         _speakingUiActive = true;
@@ -383,7 +378,11 @@ class GeminiLiveSession {
 
   void _scheduleReturnToListening() {
     _idleAfterAudioTimer?.cancel();
-    _idleAfterAudioTimer = Timer(_kPostTurnCompleteListeningDelay, () {
+    final guard = _audioProfile.postTurnEchoGuard;
+    if (guard > Duration.zero) {
+      _postTurnEchoGuardActive = true;
+    }
+    _idleAfterAudioTimer = Timer(guard, () {
       if (_running) {
         _emitListening();
       }
@@ -392,7 +391,7 @@ class GeminiLiveSession {
 
   void _emitListening() {
     _speakingUiActive = false;
-    _muteMicForAgentPlayback = false;
+    _postTurnEchoGuardActive = false;
     _emit(const GeminiLiveListening());
   }
 
@@ -459,6 +458,16 @@ class GeminiLiveSession {
       await _speaker.stop();
     } catch (e, st) {
       geminiLiveLog('speaker.stop during teardown', error: e, stackTrace: st);
+    }
+
+    try {
+      await _audioRouteMonitor.dispose();
+    } catch (e, st) {
+      geminiLiveLog(
+        'audioRouteMonitor.dispose during teardown',
+        error: e,
+        stackTrace: st,
+      );
     }
   }
 
