@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:googleai_dart/googleai_dart.dart';
 import 'package:meta/meta.dart';
 
+import 'audio/audio_route_monitor.dart';
 import 'audio/mic_capture.dart';
 import 'audio/speaker_playback.dart';
 import 'gemini_live_log.dart';
@@ -35,7 +36,9 @@ class GeminiLiveRepository {
     List<Tool>? liveTools,
     Content? liveSystemInstruction,
     GeminiLiveToolCallHandler? onToolCalls,
+    AudioRouteMonitor? audioRouteMonitor,
   }) : _model = model,
+       _audioRouteMonitor = audioRouteMonitor,
        _liveTools = liveTools,
        _liveSystemInstruction = liveSystemInstruction,
        _onToolCalls = onToolCalls,
@@ -53,10 +56,12 @@ class GeminiLiveRepository {
     List<Tool>? liveTools,
     Content? liveSystemInstruction,
     GeminiLiveToolCallHandler? onToolCalls,
+    AudioRouteMonitor? audioRouteMonitor,
   }) : _client = client,
        _model = model,
        _mic = mic,
        _speaker = speaker,
+       _audioRouteMonitor = audioRouteMonitor,
        _liveTools = liveTools,
        _liveSystemInstruction = liveSystemInstruction,
        _onToolCalls = onToolCalls;
@@ -66,6 +71,7 @@ class GeminiLiveRepository {
   final List<Tool>? _liveTools;
   final Content? _liveSystemInstruction;
   final GeminiLiveToolCallHandler? _onToolCalls;
+  final AudioRouteMonitor? _audioRouteMonitor;
   MicCapture? _mic;
   SpeakerPlayback? _speaker;
   GeminiLiveSession? _session;
@@ -108,6 +114,7 @@ class GeminiLiveRepository {
       liveTools: _liveTools,
       liveSystemInstruction: _liveSystemInstruction,
       onToolCalls: _onToolCalls,
+      audioRouteMonitor: _audioRouteMonitor,
     );
     _session = session;
     _sessionStatusSub = session.statusStream.listen(_emit);

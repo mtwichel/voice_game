@@ -14,6 +14,22 @@ microphone (record)
   -> speakers (flutter_soloud)
 ```
 
+## Voice barge-in
+
+While the model is speaking, **real microphone audio** is sent to the Live API so
+server VAD can interrupt the reply (`ActivityHandling.startOfActivityInterrupts`).
+When the server sets `interrupted: true`, queued speaker audio is cleared and the
+session returns to listening.
+
+On **macOS**, the default output device is classified at session start:
+
+- **Headphones / headset** — minimal post-turn echo guard.
+- **Built-in or external speakers** — conservative VAD plus a short post-turn
+  silence uplink (~450 ms) to reduce speaker→mic false triggers.
+
+For best results when using Mac speakers, speak clearly over the model or use
+headphones. Platform AEC may be added later if echo remains problematic.
+
 ## Usage
 
 ```dart
